@@ -26,30 +26,65 @@ To look at a different project, use the project picker. Click the folder button 
 
 ## Commands
 
-A command prints saved analysis results and exits. It needs no running dashboard, and it starts no analysis.
+A command does one thing and exits. `analyze` and `recheck` run Claude Code, so they cost tokens and need a running dashboard. The other commands work on the saved results.
 
-| Command | What it prints |
+| Command | What it does |
 | --- | --- |
-| `projects` | The projects that have analysis results, each with its health score, finding counts, number of runs and the time of the latest run. |
-| `analysis [<project>]` | The findings of one run of a project. `<project>` is a path, a folder name or a part of one. Without it, the command uses the current directory. |
-| `help [<command>]` | The commands, or the flags of one command. |
+| `projects` | Prints the projects that have analysis results, each with its health score, finding counts, number of runs and the time of the latest run. |
+| `analysis [<project>]` | Prints the findings of a project, each with its id. `<project>` is a path, a folder name or a part of one. Without it, the command uses the current directory. |
+| `analyze [<project path>]` | Starts an analysis. Without a path, it uses the current directory. |
+| `recheck [<project>]` | Asks Claude if findings are fixed now. It takes the findings whose files changed since they were last looked at. |
+| `resolve [<project>] --finding <ids>` | Marks findings as fixed, without a check. |
+| `help [<command>]` | Prints the commands, or the flags of one command. |
 
 ```bash
 npx claude-code-memory-explorer projects
 npx claude-code-memory-explorer analysis my-app --severity high
+npx claude-code-memory-explorer analyze --wait
+npx claude-code-memory-explorer recheck --wait
 ```
+
+All commands take `--user` for the user scope in place of a project (except `projects`), `--dir <path>` for the config dir and `--json` for JSON output.
 
 Flags of `analysis`:
 
 | Flag | What it does |
 | --- | --- |
-| `--user` | Shows the user scope in place of a project. |
-| `--run <n>` | Shows run `n`. Run 1 is the latest and the default. |
+| `--run <n>` | Shows only run `n`. Run 1 is the latest. Without it, the command merges the runs as the dashboard does. |
 | `--severity <level>` | Shows only `high`, `med` or `low` findings. |
 | `--kind <kind>` | Shows only one kind of finding, such as `stale`. |
 | `--dismissed` | Includes the findings that you dismissed in the dashboard. |
+| `--resolved` | Includes the findings that are resolved. |
 
-Both commands take `--dir <path>` for the config dir and `--json` for JSON output. The command shows one run. The dashboard also merges runs; the command does not.
+Flags of `analyze` and `recheck`:
+
+| Flag | What it does |
+| --- | --- |
+| `--wait` | Waits for the end and prints the result. |
+| `--timeout <seconds>` | Stops waiting after this time. The run goes on. Needs `--wait`. |
+| `--dry-run` | Prints what would be sent and what the last one cost. Costs nothing. |
+| `--model <model>` | `sonnet` (default), `opus` or `fable`. |
+| `--include <list>` | `analyze` only. Adds `claude-md`, `skills` or `agents`, separated by commas, to the auto memory files. |
+| `--force` | `analyze` only. Runs again, and costs tokens again, when no file changed. |
+| `--finding <ids>` | `recheck` only. Checks these findings, also when no file changed. |
+| `--all` | `recheck` only. Checks every finding that no recheck found fixed, except the dismissed ones. |
+
+Flags of `resolve`:
+
+| Flag | What it does |
+| --- | --- |
+| `--finding <ids>` | The findings, separated by commas. |
+| `--note <text>` | Says what you fixed and where. A recheck reads it. |
+| `--undo` | Opens the findings again, also when they were dismissed. |
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Done, or nothing to do. |
+| `1` | The command or the run failed. |
+| `2` | No dashboard runs for the config dir, or it is too old. |
+| `3` | `--timeout` was reached. |
+
+A finding id comes from the kind and the title. A new run that words the same problem differently gives it a new id.
 
 ## Environment variables
 
@@ -123,7 +158,7 @@ Browsing changes nothing. The app writes to disk only in these cases:
 - **Start.** Writes `<config dir>/.memory/server.json` with the process id, the port and the path of the app's script, and removes it on exit. Other tools read it to find the running app and its commands.
 - **Delete file.** Removes the file after you confirm.
 - **Cleanup orphaned refs.** Rewrites a `MEMORY.md` and removes the `- [name](file.md)` lines whose target file does not exist.
-- **Analyze.** Saves runs and dismissed findings in `<config dir>/memory-analysis/`, one file for each project and one that all projects share for the user `CLAUDE.md`. See [Analyze memory with Claude](/claude-code-memory/guides/analyze/).
+- **Analyze.** Saves runs and dismissed findings in `<config dir>/memory-analysis/`, one file for each project and one that all projects share for the user `CLAUDE.md`. What you marked as fixed and what a recheck found is in its `resolved` folder. See [Analyze memory with Claude](/claude-code-memory/guides/analyze/).
 
 Delete and Cleanup work only on paths inside the config dir, the current project, or the auto memory base dir. Other paths get a 403.
 

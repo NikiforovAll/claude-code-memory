@@ -9,8 +9,11 @@ const { execFileSync, spawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const { assertOpenTarget, openInEditor } = require('./lib/open-editor');
 const { createNetGuard } = require('./lib/net-guard');
-const { createAnalysisStore, encodeProjectPath, EMPTY_ANALYSIS, USER_SCOPE } = require('./lib/analysis-store');
+const { ANALYSIS_MODELS, createAnalysisStore, encodeProjectPath, EMPTY_ANALYSIS, USER_SCOPE } = require('./lib/analysis-store');
+const { contentHash } = require('./lib/findings');
+const { checkedOf, createMarker, pickRecheck, resolveFindings, saveVerdicts } = require('./lib/resolve');
 const { DEFAULT_CLAUDE_DIR, expandHome, resolveClaudeDir } = require('./lib/claude-dir');
+const { SERVER_API, readServerFile, serverFile } = require('./lib/server-file');
 
 // #region CLI_ARGS
 
@@ -623,7 +626,8 @@ function findMemoryDirBySubstring(projectPath) {
 
 const micromatch = require('micromatch');
 
-function getStack() {
+function getStack(project = currentProjectPath) {
+  if (project !== currentProjectPath) return discoverMemorySources(project);
   return cached('stack', () => discoverMemorySources(currentProjectPath));
 }
 
@@ -770,14 +774,18 @@ const ANALYSIS_SCHEMA = {
   required: ['summary', 'findings'],
 };
 
-const { get: getAnalysisState, save: saveAnalysisState } = createAnalysisStore(CLAUDE_DIR);
+const analysisStore = createAnalysisStore(CLAUDE_DIR);
+const { get: getAnalysisState, save: saveAnalysisState, resolutions: getResolutions } = analysisStore;
 const MAX_ANALYSIS_RUNS = 10;
 
-function memoryContentHash(sources) {
+function memoryContentHash(sources, textOf = (s) => contentHash(s.content)) {
   const h = crypto.createHash('sha1');
-  for (const s of sources) h.update(s.path).update('\0').update(s.content).update('\0');
+  for (const s of sources) h.update(s.path).update('\0').update(textOf(s)).update('\0');
   return h.digest('hex');
 }
+
+// Runs saved up to 1.4 hashed the raw text; taking them as changed would pay for the same run again.
+const matchesHash = (hash, sources) => hash === memoryContentHash(sources) || hash === memoryContentHash(sources, (s) => s.content);
 
 // Distilled from the "writing-for-agents" skill — inlined so the audit never depends on
 // that skill being installed on the machine running the analysis. Split into a shared
@@ -938,8 +946,6 @@ function buildAnalyzePrompt(memSources, skillSources, agentSources, claudeMdSour
   return parts.join('\n');
 }
 
-const ANALYSIS_MODELS = new Set(['sonnet', 'opus', 'fable']);
-
 // Custom subagents for the per-file review fan-out (`claude --agents`). Each source
 // type gets its own reviewer whose rubric and verification instructions live in the
 // agent's system prompt — the parent orchestrator only passes file name + content.
@@ -1013,11 +1019,11 @@ const ANALYSIS_AGENTS = {
 // stays auto-denied by headless mode's default permissions.
 const ANALYSIS_ALLOWED_TOOLS = ['Bash(command -v:*)', 'Bash(which:*)', 'Bash(where:*)'];
 
-function runClaudeAnalysis(prompt, model, cwd) {
+const ANALYSIS_ARGS = ['--agents', JSON.stringify(ANALYSIS_AGENTS), '--allowedTools', ...ANALYSIS_ALLOWED_TOOLS];
+
+function runClaudeAnalysis(prompt, model, cwd, { schema = ANALYSIS_SCHEMA, extraArgs = ANALYSIS_ARGS, list = 'findings' } = {}) {
   return new Promise((resolve) => {
-    const args = ['-p', '--output-format', 'json', '--json-schema', JSON.stringify(ANALYSIS_SCHEMA)];
-    args.push('--agents', JSON.stringify(ANALYSIS_AGENTS));
-    args.push('--allowedTools', ...ANALYSIS_ALLOWED_TOOLS);
+    const args = ['-p', '--output-format', 'json', '--json-schema', JSON.stringify(schema), ...extraArgs];
     if (model) args.push('--model', model);
     let child;
     try {
@@ -1045,7 +1051,7 @@ function runClaudeAnalysis(prompt, model, cwd) {
         // findings list, which the UI cannot tell apart from a genuine all-clear —
         // so treat a missing payload as a failure rather than as "no problems".
         const data = envelope.structured_output;
-        if (!data || !Array.isArray(data.findings)) {
+        if (!data || !Array.isArray(data[list])) {
           return finish({ ok: false, error: 'Claude Code returned no structured output — the audit did not complete, so no result is being shown.' });
         }
         finish({ ok: true, data, costUsd: envelope.total_cost_usd, durationMs: envelope.duration_ms });
@@ -1069,16 +1075,20 @@ function analyzableSources(stack) {
   );
 }
 
+const INCLUDE_SCOPES = { 'claude-md': ['project', 'local'], skills: ['skill'], agents: ['agent-memory'] };
+
 // Resolve the analysis scope: explicit ids from the picker, or the default set
-// (auto memory only — skills, agent memory, and CLAUDE.md files are opt-in).
-function selectAnalysisSources(stack, ids) {
+// (auto memory only — skills, agent memory, and CLAUDE.md files are opt-in), plus
+// the groups that `include` names.
+function selectAnalysisSources(stack, ids, { project = currentProjectPath, include = [] } = {}) {
   const all = analyzableSources(stack);
   if (Array.isArray(ids) && ids.length) {
     const wanted = new Set(ids);
     return all.filter((s) => wanted.has(s.id));
   }
   // The user scope has no auto memory, so its default is the user CLAUDE.md.
-  return all.filter((s) => s.scope === (currentProjectPath ? 'memory' : 'user'));
+  const scopes = new Set([project ? 'memory' : 'user', ...include.flatMap((k) => INCLUDE_SCOPES[k])]);
+  return all.filter((s) => scopes.has(s.scope));
 }
 
 function scopeDescription(selected) {
@@ -1116,35 +1126,51 @@ app.get('/api/memory/analysis', (_req, res) => {
     const stack = getStack();
     if (st.result) {
       const selected = selectAnalysisSources(stack, st.ids);
-      const hash = selected.length ? memoryContentHash(selected) : null;
-      stale = st.hash !== hash;
+      stale = !matchesHash(st.hash, selected);
     }
     if (us.result) {
       const selected = us.ids ? selectAnalysisSources(stack, us.ids) : [];
-      userStale = us.hash !== (selected.length ? memoryContentHash(selected) : null);
+      userStale = !matchesHash(us.hash, selected);
     }
   }
+  // `user` tells the page which entry to name when it resolves or rechecks the finding.
+  const withState = (runs, key, state) => {
+    const mark = createMarker(analysisStore, key, state);
+    const decorate = (run) => (f) => ({ ...f, state: { ...mark({ run, f }).state, user: key === USER_SCOPE } });
+    return (runs || []).map((run) => ({ ...run, result: run.result && { ...run.result, findings: (run.result.findings || []).map(decorate(run)) } }));
+  };
   res.json({
-    pending: st.pending,
+    pending: currentProjectPath ? [...st.pending, ...us.pending] : st.pending,
     result: st.result,
     error: st.error,
+    errorKind: st.errorKind,
     ts: st.ts,
     stale,
     project: currentProjectPath,
-    runs: st.runs || [],
+    runs: withState(st.runs, analysisProject(), st),
     dismissed: st.dismissed || [],
-    user: { result: us.result, ts: us.ts, stale: userStale, runs: us.runs || [], dismissed: us.dismissed || [] },
+    user: { error: currentProjectPath ? us.error : null, result: us.result, ts: us.ts, stale: userStale, runs: withState(us.runs, USER_SCOPE, us), dismissed: us.dismissed || [] },
   });
 });
 
-// scope:'user' targets the shared user-scope entry, so the action holds across
-// projects; anything else targets the current project's entry.
-function analysisTarget(req) {
-  return req.body?.scope === 'user' ? USER_SCOPE : analysisProject();
+// The entry a request names, else the open project's; `path` is null for the user scope, whose
+// entry all projects share. A named project leaves the open one alone, so a CLI run does not move
+// the dashboard.
+function analysisTarget(req, res, next) {
+  const { user, scope, project } = req.body || {};
+  let target = currentProjectPath;
+  if (user === true || scope === 'user') target = null;
+  else if (project !== undefined) {
+    if (typeof project !== 'string' || !project) return res.status(400).json({ error: 'project must be a path' });
+    target = path.resolve(expandHome(project));
+    if (!fs.existsSync(target)) return res.status(404).json({ error: `directory not found: ${target}` });
+  }
+  req.target = { path: target, key: target || USER_SCOPE };
+  next();
 }
 
-app.post('/api/memory/analysis/delete-run', (req, res) => {
-  const target = analysisTarget(req);
+app.post('/api/memory/analysis/delete-run', analysisTarget, (req, res) => {
+  const target = req.target.key;
   const st = getAnalysisState(target);
   const ts = req.body?.ts;
   const runs = (st.runs || []).filter((run) => run.ts !== ts);
@@ -1155,8 +1181,8 @@ app.post('/api/memory/analysis/delete-run', (req, res) => {
 
 // Dismissals persist per project so they survive reloads and re-runs.
 // Body: {key} adds, {all:true} clears.
-app.post('/api/memory/analysis/dismiss', (req, res) => {
-  const target = analysisTarget(req);
+app.post('/api/memory/analysis/dismiss', analysisTarget, (req, res) => {
+  const target = req.target.key;
   const st = getAnalysisState(target);
   const set = new Set(st.dismissed || []);
   if (req.body?.all) set.clear();
@@ -1169,13 +1195,54 @@ app.post('/api/memory/analysis/dismiss', (req, res) => {
   res.json({ ok: true, dismissed: [...set] });
 });
 
-app.post('/api/memory/analyze', (req, res) => {
-  const prev = getAnalysisState(analysisProject());
-  const stack = getStack();
-  const ids = req.body?.ids;
-  const selected = selectAnalysisSources(stack, ids);
+app.post('/api/memory/analysis/resolve', analysisTarget, (req, res) => {
+  const { finding, note, undo } = req.body || {};
+  if (typeof finding !== 'string') return res.status(400).json({ error: 'finding required' });
+  const r = resolveFindings(analysisStore, req.target.key, [finding], { note: typeof note === 'string' ? note : null, undo: undo === true });
+  if (r.unknown.length) return res.status(404).json({ error: `no finding ${finding}` });
+  res.json({ ok: true });
+});
+
+const runningWith = (st, hash) => st.pending.find((p) => !p.stalled && p.hash === hash);
+
+// Starting a fresh run retires stalled leftovers — the user has moved on.
+function beginRun(project, st, entry) {
+  saveAnalysisState(project, { ...st, pending: [...st.pending.filter((p) => !p.stalled), entry] });
+}
+
+// Re-reads from disk — parallel runs or another instance may have finished meanwhile.
+function endRun(project, id, { error = null, kind = null, run = null }) {
+  const cur = getAnalysisState(project);
+  saveAnalysisState(project, {
+    ...cur,
+    pending: cur.pending.filter((p) => p.id !== id),
+    error,
+    errorRun: error ? id : null,
+    errorKind: error ? kind : null,
+    runs: run ? withRun(cur, run) : cur.runs,
+  });
+}
+
+// Prepend a run to an entry's history, newest first, capped.
+const withRun = (cur, run) => [run, ...(cur.runs || [])].slice(0, MAX_ANALYSIS_RUNS);
+
+// Body: {project | user, ids | include, model, force, dryRun}. With no project it is the open one.
+app.post('/api/memory/analyze', analysisTarget, (req, res) => {
+  const include = req.body?.include ?? [];
+  if (!Array.isArray(include) || !include.every((k) => Object.hasOwn(INCLUDE_SCOPES, k))) {
+    return res.status(400).json({ error: `include takes ${Object.keys(INCLUDE_SCOPES).join(', ')}` });
+  }
+  // Captured now: the user may switch projects while the run is in flight, and the result
+  // must land under the project it was computed for.
+  const { path: projectPath, key: project } = req.target;
+  const prev = getAnalysisState(project);
+  const stack = getStack(projectPath);
+  const ids = Array.isArray(req.body?.ids) && req.body.ids.length ? req.body.ids : null;
+  const selected = selectAnalysisSources(stack, ids, { project: projectPath, include });
   if (!selected.length) return res.status(404).json({ error: 'nothing to analyze for this scope' });
   const hash = memoryContentHash(selected);
+  const scopeDesc = scopeDescription(selected);
+  const about = { project: projectPath, scope: scopeDesc, files: selected.map((s) => s.name) };
   // The user CLAUDE.md is audited when picked; otherwise it stays reference
   // context for the 'promote' kind.
   const userSelected = selected.find((s) => s.scope === 'user');
@@ -1183,9 +1250,13 @@ app.post('/api/memory/analyze', (req, res) => {
   // where its cache hit must be checked.
   const userOnly = !!userSelected && selected.length === 1;
   const cacheEntry = userOnly ? getAnalysisState(USER_SCOPE) : prev;
-  if (!req.body?.force && cacheEntry.result && cacheEntry.hash === hash) {
-    return res.json({ cached: true });
+  const unchanged = !!cacheEntry.result && matchesHash(cacheEntry.hash, selected);
+  if (req.body?.dryRun) {
+    return res.json({ dryRun: true, ...about, unchanged, lastCostUsd: cacheEntry.result?.costUsd ?? null, lastModel: cacheEntry.result?.model ?? null });
   }
+  const same = runningWith(prev, hash);
+  if (same) return res.json({ running: true, run: same.id, ...about });
+  if (!req.body?.force && unchanged) return res.json({ cached: true, run: cacheEntry.runs[0].id ?? null, ts: cacheEntry.ts, ...about });
   const memSources = selected.filter((s) => s.scope === 'memory');
   const skills = selected.filter((s) => s.scope === 'skill');
   const agentSources = selected.filter((s) => s.scope === 'agent-memory');
@@ -1193,31 +1264,23 @@ app.post('/api/memory/analyze', (req, res) => {
   const userSrc = userSelected || stack.find((s) => s.id === 'user-claude-md');
   const prompt = buildAnalyzePrompt(memSources, skills, agentSources, claudeMdSources, userSrc, !!userSelected);
   // The user entry is also read from projects, where the default selection differs, so it keeps its ids.
-  const stateIds = Array.isArray(ids) && ids.length ? ids : currentProjectPath ? null : selected.map((s) => s.id);
-  const model = ANALYSIS_MODELS.has(req.body?.model) ? req.body.model : null;
-  // Capture the project now — the user may switch projects while the run is in flight,
-  // and the result must land under the project it was computed for.
-  const project = analysisProject();
+  const stateIds = ids || (projectPath && !include.length ? null : selected.map((s) => s.id));
+  const model = ANALYSIS_MODELS.includes(req.body?.model) ? req.body.model : null;
   const runId = crypto.randomUUID();
-  const scopeDesc = scopeDescription(selected);
+  const startedAt = Date.now();
   // In the user scope the run already lands in the user entry, so there is nothing to split off.
   const splitUser = !!userSelected && project !== USER_SCOPE;
-  saveAnalysisState(project, {
-    ...prev,
-    // Starting a fresh run retires stalled leftovers — the user has moved on.
-    pending: [...prev.pending.filter((p) => !p.stalled), { id: runId, startedAt: Date.now(), model, scopeDesc }],
-  });
+  beginRun(project, prev, { id: runId, startedAt, model, scopeDesc, hash });
   const userHash = userSelected ? memoryContentHash([userSelected]) : null;
   // Snapshot the audited files into the run — the stack changes over time, so
   // historical runs must not re-derive their scope from the live stack. The user
   // file is owned by the user-scope entry's snapshot, not the project's.
   // Snapshotting up front also keeps `selected` (full file contents) out of the
   // completion closure, which can live for hours on a run that never returns.
-  const audited = selected.filter((s) => !splitUser || s.scope !== 'user').map((s) => ({ id: s.id, name: s.name, scope: s.scope, lines: s.lines }));
-  const userAudited = userSelected ? [{ id: userSelected.id, name: userSelected.name, scope: 'user', lines: userSelected.lines }] : null;
+  const snapshot = (s) => ({ id: s.id, name: s.name, scope: s.scope, lines: s.lines, path: s.path, hash: contentHash(s.content) });
+  const audited = selected.filter((s) => !splitUser || s.scope !== 'user').map(snapshot);
+  const userAudited = userSelected ? [snapshot(userSelected)] : null;
   const userId = userSelected?.id || null;
-  // Prepend a run to an entry's history, newest first, capped.
-  const withRun = (cur, run) => [run, ...(cur.runs || [])].slice(0, MAX_ANALYSIS_RUNS);
   runClaudeAnalysis(prompt, model, userOnly || project === USER_SCOPE ? os.homedir() : project).then((r) => {
     const ts = Date.now();
     let result = r.ok ? { ...r.data, costUsd: r.costUsd, durationMs: r.durationMs, scopeDesc, model } : null;
@@ -1233,6 +1296,8 @@ app.post('/api/memory/analyze', (req, res) => {
       const all = result.findings;
       const uCur = getAnalysisState(USER_SCOPE);
       const uRun = {
+        id: runId,
+        startedAt,
         result: { ...result, findings: all.filter((f) => f.scope === 'user'), scopeDesc: 'user CLAUDE.md' },
         ts,
         hash: userHash,
@@ -1242,17 +1307,110 @@ app.post('/api/memory/analyze', (req, res) => {
       saveAnalysisState(USER_SCOPE, { ...uCur, runs: withRun(uCur, uRun) });
       result = { ...result, findings: all.filter((f) => f.scope !== 'user') };
     }
-    // Re-read from disk — parallel runs or another instance may have finished meanwhile.
-    const cur = getAnalysisState(project);
-    const runs = result && !(userOnly && splitUser) ? withRun(cur, { result, ts, hash, ids: stateIds, audited }) : cur.runs || [];
-    saveAnalysisState(project, {
-      ...cur,
-      pending: cur.pending.filter((p) => p.id !== runId),
-      error: r.ok ? null : r.error,
-      runs,
-    });
+    const run = result && !(userOnly && splitUser) ? { id: runId, startedAt, result, ts, hash, ids: stateIds, audited } : null;
+    endRun(project, runId, { error: r.ok ? null : r.error, run });
   });
-  res.status(202).json({ ok: true });
+  res.status(202).json({ ok: true, run: runId, ...about });
+});
+
+const RECHECK_SCHEMA = {
+  type: 'object',
+  properties: {
+    verdicts: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { id: { type: 'string' }, verdict: { type: 'string', enum: ['fixed', 'open', 'unsure'] }, reason: { type: 'string' } },
+        required: ['id', 'verdict', 'reason'],
+      },
+    },
+  },
+  required: ['verdicts'],
+};
+
+// No reviewers and no MCP servers: the text to judge is in the prompt, and the read tools are for
+// the few facts that text alone cannot settle.
+const RECHECK_ARGS = ['--tools', 'Read,Grep,Glob', '--strict-mcp-config'];
+
+function buildRecheckPrompt(targets, files) {
+  const parts = [
+    'An earlier audit of the files that shape Claude Code behavior reported the findings below. The files may have changed since. Decide for each finding whether it still applies. Report no new findings.',
+    '',
+    'Verdicts:',
+    '- fixed: the problem is gone. When the edit replaced one claim about the repository or the machine with another, check the new claim with your read tools first.',
+    '- open: the problem is still there, in full or in part. A changed file is not a sign of a fix.',
+    '- unsure: you cannot tell. Name the fact or file you would need.',
+    '',
+    'Rules:',
+    '- Judge from the current text below. Look something up only when the verdict depends on it, with as few lookups as you can. Your working directory is the project root.',
+    '- A NOTE is what the person or agent that made the fix says. It can point to where the fix is; it does not prove the fix.',
+    '- reason: one sentence with the evidence.',
+    '- Return one verdict for each finding id.',
+    '',
+    `Global CLAUDE.md, for findings that ask to move text there: ${USER_CLAUDE_MD}`,
+    '',
+    'FINDINGS:',
+  ];
+  for (const t of targets) {
+    parts.push(`=== ${t.state.id} [${t.f.severity}] ${t.f.kind}: ${t.f.title} ===`, `Files: ${(t.f.files || []).join(', ') || '(none)'}`, t.f.detail);
+    if (t.f.evidence) parts.push(`Evidence then: ${t.f.evidence}`);
+    parts.push(`Suggested fix: ${t.f.suggestion}`);
+    if (t.state.claim?.note) parts.push(`NOTE: ${t.state.claim.note}`);
+    parts.push('');
+  }
+  parts.push('CURRENT FILES:');
+  for (const s of files) {
+    let text = '(the file no longer exists)';
+    try {
+      text = fs.readFileSync(s.path, 'utf-8');
+    } catch {}
+    parts.push(`=== FILE: ${s.name} ===`, `PATH: ${s.path}`, text, '');
+  }
+  return parts.join('\n');
+}
+
+// Body: {project | user, findings: [id] | all, model, dryRun}. By default it takes the open and
+// claimed ones whose files changed since they were last looked at; `all` takes them all.
+app.post('/api/memory/recheck', analysisTarget, (req, res) => {
+  const { path: projectPath, key: project } = req.target;
+  let paths;
+  const pathOf = (id) => {
+    paths ??= new Map(getStack(projectPath).map((s) => [s.id, s.path]));
+    return paths.get(id);
+  };
+  const ids = Array.isArray(req.body?.findings) ? req.body.findings : null;
+  const picked = pickRecheck(analysisStore, project, { ids, all: req.body?.all === true, pathOf });
+  if (picked.unknown.length) return res.status(404).json({ error: `no finding ${picked.unknown.join(', ')}` });
+  if (picked.dismissed.length) return res.status(409).json({ error: `dismissed: ${picked.dismissed.join(', ')}. Resolve a dismissed finding first, then recheck it` });
+  const { targets, files, unknownHash } = picked;
+  const about = {
+    project: projectPath,
+    findings: targets.map((t) => ({ id: t.state.id, title: t.f.title })),
+    files: files.map((s) => s.name),
+    unknownHash,
+  };
+  const last = getResolutions(project).rechecks[0];
+  if (req.body?.dryRun) return res.json({ dryRun: true, ...about, lastCostUsd: last?.costUsd ?? null, lastModel: last?.model ?? null });
+  if (!targets.length) return res.json({ nothing: true, ...about });
+  const prev = getAnalysisState(project);
+  const hash = `recheck:${contentHash(targets.map((t) => t.state.id).sort().join() + files.map((s) => s.now).join())}`;
+  const same = runningWith(prev, hash);
+  if (same) return res.json({ running: true, run: same.id, ...about });
+  const model = ANALYSIS_MODELS.includes(req.body?.model) ? req.body.model : 'sonnet';
+  const runId = crypto.randomUUID();
+  const scopeDesc = `recheck of ${targets.length} finding${targets.length === 1 ? '' : 's'}`;
+  const startedAt = Date.now();
+  const checked = checkedOf(targets);
+  beginRun(project, prev, { id: runId, kind: 'recheck', startedAt, model, scopeDesc, hash });
+  runClaudeAnalysis(buildRecheckPrompt(targets, files), model, projectPath || os.homedir(), { schema: RECHECK_SCHEMA, extraArgs: RECHECK_ARGS, list: 'verdicts' })
+    .then((r) => {
+      if (!r.ok) return r.error;
+      saveVerdicts(analysisStore, project, checked, r.data.verdicts, { run: runId, startedAt, model, costUsd: r.costUsd, durationMs: r.durationMs });
+      return null;
+    })
+    .catch((e) => `Could not save the recheck: ${e.message}`)
+    .then((error) => endRun(project, runId, { error, kind: 'recheck' }));
+  res.status(202).json({ ok: true, run: runId, ...about });
 });
 
 // #endregion ANALYZER
@@ -1459,14 +1617,14 @@ app.get('/api/imports', (req, res) => {
 
 // #region STARTUP
 
-const SERVER_FILE = path.join(CLAUDE_DIR, '.memory', 'server.json');
+const SERVER_FILE = serverFile(CLAUDE_DIR);
 
 // cck reads `script` to name the CLI to Kanbot, since under the hub it is not on PATH. A killed
 // server leaves the file behind, so readers check the pid.
 function writeServerFile(port) {
   try {
     fs.mkdirSync(path.dirname(SERVER_FILE), { recursive: true });
-    fs.writeFileSync(SERVER_FILE, JSON.stringify({ pid: process.pid, port, script: path.join(__dirname, 'bin.js') }));
+    fs.writeFileSync(SERVER_FILE, JSON.stringify({ pid: process.pid, port, api: SERVER_API, script: path.join(__dirname, 'bin.js') }));
   } catch (err) {
     console.warn('[Startup] cannot write server.json:', err.message);
   }
@@ -1474,7 +1632,7 @@ function writeServerFile(port) {
 
 process.on('exit', () => {
   try {
-    if (JSON.parse(fs.readFileSync(SERVER_FILE, 'utf8')).pid === process.pid) fs.unlinkSync(SERVER_FILE);
+    if (readServerFile(CLAUDE_DIR)?.pid === process.pid) fs.unlinkSync(SERVER_FILE);
   } catch {}
 });
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => process.exit(0));

@@ -1942,6 +1942,19 @@ body.light {
   content: 'fix: ';
   color: var(--text-muted);
 }
+.analysis-card-state {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+.analysis-card.resolved {
+  opacity: 0.7;
+}
+.note-gap {
+  display: inline-block;
+  width: 14px;
+}
 .analysis-card-files {
   margin-top: 8px;
   display: flex;

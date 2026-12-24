@@ -202,6 +202,17 @@ async function fetchJSON(url) {
   return res.json();
 }
 
+async function postJSON(url, body) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  return data;
+}
+
 // #endregion FETCH
 
 // #region PROJECT
@@ -1181,6 +1192,13 @@ function dismissScope(f) {
 function isDismissed(f) {
   return dismissedByScope[dismissScope(f)].has(findingKey(f));
 }
+function isResolved(f) {
+  return f.state?.status === 'resolved' && !isDismissed(f);
+}
+function isOpen(f) {
+  return !isDismissed(f) && f.state?.status !== 'resolved';
+}
+let showResolved = false;
 function dismissedCount() {
   return dismissedByScope.project.size + dismissedByScope.user.size;
 }
@@ -1228,7 +1246,7 @@ function computeTreeHealth(st) {
   if (!run) return;
   for (const s of runAuditedSources(run)) auditedIds.add(s.id);
   for (const f of run.result?.findings || []) {
-    if (isDismissed(f)) continue;
+    if (!isOpen(f)) continue;
     for (const name of f.files || []) {
       for (const id of findingFileIds(name, f.scope)) {
         const cur = treeHealth.get(id) || { high: 0, med: 0, low: 0 };
@@ -1265,20 +1283,7 @@ async function _runAnalysis(force, ids) {
   try {
     const body = { force: !!force, model: analysisModel };
     if (Array.isArray(ids) && ids.length) body.ids = ids;
-    const res = await fetch('/api/memory/analyze', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) {
-      const msg = await res
-        .json()
-        .then((e) => e.error)
-        .catch(() => `Analyze failed (${res.status})`);
-      showToast(msg, 'error');
-      return;
-    }
-    const data = await res.json().catch(() => ({}));
+    const data = await postJSON('/api/memory/analyze', body);
     if (data.cached) showToast('Memory unchanged — showing cached analysis. Use Re-run to force.', 'info');
   } catch (err) {
     showToast(err.message, 'error');
@@ -1312,6 +1317,10 @@ async function refreshAnalysis() {
   const pollKey = JSON.stringify([
     tsKey,
     st.error,
+    st.user?.error,
+    allAnalysisRuns(st).flatMap((e) =>
+      (e.run.result?.findings || []).map((f) => [f.state?.status, f.state?.changed, f.state?.check?.ts]),
+    ),
     [...dismissedByScope.project, ...dismissedByScope.user],
     (st.pending || []).map((p) => `${p.id}${p.stalled ? ':stalled' : ''}`),
   ]);
@@ -1570,7 +1579,7 @@ function _copyFindingPrompt(idx) {
 }
 
 function _copyAllFindings() {
-  const live = analysisFindings.filter((f) => !isDismissed(f));
+  const live = analysisFindings.filter(isOpen);
   if (!live.length) return;
   copyText(live.map(findingPrompt).join('\n\n---\n\n'), `${live.length} prompts copied`);
 }
@@ -1613,6 +1622,60 @@ function _dismissFinding(btn, idx) {
   if (f) dismissFinding(btn, f, rerenderAnalysis);
 }
 
+// The server decides what is resolved, so the page asks it again instead of guessing.
+async function setResolved(f, undo) {
+  if (!f?.state) return;
+  try {
+    await postJSON('/api/memory/analysis/resolve', { finding: f.state.id, undo, user: f.state.user });
+    fixSelected.delete(findingKey(f));
+    await refreshAnalysis();
+  } catch (e) {
+    showToast(e.message, 'error');
+  }
+}
+
+function _resolveFinding(idx, undo) {
+  return setResolved(analysisFindings[idx], undo);
+}
+
+function _resolveLatestFinding(i) {
+  return setResolved(mergedRunView(lastAnalysisSt)?.result?.findings?.[i], false);
+}
+
+function _toggleResolved() {
+  showResolved = !showResolved;
+  rerenderAnalysis();
+}
+
+const changedFindings = (merged) =>
+  (merged?.result?.findings || []).filter((f) => isOpen(f) && f.state?.changed?.length);
+
+async function _recheckChanged() {
+  const due = changedFindings(mergedRunView(lastAnalysisSt));
+  try {
+    for (const user of [false, true]) {
+      const findings = due.filter((f) => f.state.user === user).map((f) => f.state.id);
+      if (findings.length) await postJSON('/api/memory/recheck', { findings, model: analysisModel, user });
+    }
+  } catch (e) {
+    showToast(e.message, 'error');
+  }
+  refreshAnalysis();
+}
+
+// What happened to a finding after its run: marked as fixed, rechecked, or its files changed.
+function renderFindingState(f) {
+  const { claim, check, changed } = f.state || {};
+  const lines = [];
+  if (claim) lines.push(`Marked fixed ${analysisTimeAgo(claim.ts)}${claim.note ? `: ${claim.note}` : ''}`);
+  if (check) {
+    const verdict = { fixed: 'fixed', open: 'still open', unsure: 'unsure' }[check.verdict];
+    lines.push(`Rechecked ${analysisTimeAgo(check.ts)} — ${verdict}. ${check.reason}`);
+  }
+  if (changed?.length) lines.push(`Changed since, not rechecked: ${changed.join(', ')}`);
+  return lines.map((l) => `<div class="analysis-card-state">${esc(l)}</div>`).join('');
+}
+
 function _restoreDismissed() {
   for (const scope of Object.keys(dismissedByScope)) {
     if (dismissedByScope[scope].size) persistDismissed(scope, { all: true });
@@ -1641,6 +1704,8 @@ const COPY_ICON =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
 const DISMISS_ICON =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>';
+const CHECK_ICON =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 6L9 17l-5-5"/></svg>';
 const FILE_ICON =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>';
 
@@ -1762,7 +1827,7 @@ function sevCounts(findings) {
 
 function renderHealthDash(st, shown) {
   // Score, tiles, and clean count track the live (non-dismissed) list they sit above.
-  const findings = (shown.result?.findings || []).filter((f) => !isDismissed(f));
+  const findings = (shown.result?.findings || []).filter(isOpen);
   const c = sevCounts(findings);
   const audited = runAuditedSources(shown);
   const dirty = new Set(findings.flatMap((f) => (f.files || []).flatMap((n) => findingFileIds(n, f.scope))));
@@ -1811,7 +1876,7 @@ function renderTrend(st) {
 function renderMemoryMap(shown) {
   const audited = runAuditedSources(shown);
   if (!audited.length) return '';
-  const findings = (shown.result?.findings || []).filter((f) => !isDismissed(f));
+  const findings = (shown.result?.findings || []).filter(isOpen);
   const perFile = new Map();
   for (const f of findings) {
     for (const name of f.files || []) {
@@ -1848,7 +1913,7 @@ function renderFileFindings(source) {
   if (!run) return '';
   const hits = (run.result?.findings || [])
     .map((f, i) => [f, i])
-    .filter(([f]) => (f.files || []).some((n) => findingFileIds(n, f.scope).includes(source.id)) && !isDismissed(f));
+    .filter(([f]) => (f.files || []).some((n) => findingFileIds(n, f.scope).includes(source.id)) && isOpen(f));
   if (!hits.length) return '';
   let html = `<div class="preview-findings"><div class="pf-label">Claude analysis — ${hits.length} finding${hits.length > 1 ? 's' : ''} for this file</div>`;
   for (const [f, i] of hits) {
@@ -1860,10 +1925,12 @@ function renderFileFindings(source) {
     html += `<span class="analysis-card-title">${esc(f.title)}</span>`;
     html += '<span class="card-actions">';
     html += `<button class="card-btn" onclick="event.stopPropagation();_copyLatestFindingPrompt(${i})" title="Copy an agent-ready instruction for this finding">${COPY_ICON}Copy prompt</button>`;
-    html += `<button class="card-btn" onclick="event.stopPropagation();_dismissLatestFinding(this, ${i})" title="Drop this finding from the list">${DISMISS_ICON}Dismiss</button>`;
+    html += `<button class="card-btn" onclick="event.stopPropagation();_resolveLatestFinding(${i})" title="The file is fixed. A later run can open the finding again">${CHECK_ICON}Mark fixed</button>`;
+    html += `<button class="card-btn" onclick="event.stopPropagation();_dismissLatestFinding(this, ${i})" title="Not a problem: hide it, also in later runs">${DISMISS_ICON}Dismiss</button>`;
     html += '</span></div>';
     html += `<div class="analysis-card-detail">${esc(f.detail)}</div>`;
     html += `<div class="analysis-card-suggestion">${esc(f.suggestion)}</div>`;
+    html += renderFindingState(f);
     html += '</div>';
   }
   html += '</div>';
@@ -1909,7 +1976,7 @@ function _copyFixPlan() {
   );
 }
 
-function renderAnalysisHead(st, r, ts) {
+function renderAnalysisHead(st, r, ts, merged) {
   const meta = [];
   if (ts) meta.push(analysisTimeAgo(ts));
   if (r?.costUsd != null) meta.push(`$${r.costUsd.toFixed(2)}`);
@@ -1921,6 +1988,9 @@ function renderAnalysisHead(st, r, ts) {
   let html = '<div class="analysis-head">';
   html += '<span class="analysis-title">Claude analysis</span>';
   html += `<span class="analysis-meta">${esc(meta.join(' · '))}</span>`;
+  const nChanged = changedFindings(merged).length;
+  if (nChanged && !(st.pending || []).some((p) => p.kind === 'recheck' && !p.stalled))
+    html += `<button class="action-btn small" onclick="_recheckChanged()" title="Ask Claude if the findings whose files changed are fixed. Costs tokens, less than an analysis">Recheck ${nChanged} changed</button>`;
   if (r && (r.findings || []).length)
     html += '<button class="action-btn small" onclick="_copyAllFindings()">Copy all</button>';
   html += `<button class="action-btn small primary" onclick="_toggleScopePanel()">New analysis…</button>`;
@@ -1938,11 +2008,7 @@ function _setAnalysisRun(i) {
 
 async function _deleteAnalysisRun(ev, ts, scope) {
   ev.stopPropagation();
-  await fetch('/api/memory/analysis/delete-run', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ts, scope }),
-  });
+  await postJSON('/api/memory/analysis/delete-run', { ts, scope }).catch((e) => showToast(e.message, 'error'));
   resetAnalysisView();
   analysisTs = null; // force refreshAnalysis to re-adopt the new latest run
   refreshAnalysis();
@@ -1983,24 +2049,29 @@ function renderRunningBanner(st) {
     if (p.stalled) {
       html += `<div class="analysis-status analysis-stalled">Run appears stalled (server restarted mid-run?) — its result will surface if it ever completes.${meta}</div>`;
     } else {
-      html += `<div class="analysis-status"><span class="analysis-spinner"></span>Analyzing memory with Claude Code — usually 30–90s…${meta}</div>`;
+      html += `<div class="analysis-status"><span class="analysis-spinner"></span>${p.kind === 'recheck' ? 'Rechecking findings with Claude Code…' : 'Analyzing memory with Claude Code — usually 30–90s…'}${meta}</div>`;
     }
   }
   return html;
 }
 
 function renderAnalysis(st) {
-  const shown = analysisRunIdx < 0 ? mergedRunView(st) : allAnalysisRuns(st)[analysisRunIdx]?.run;
+  const merged = mergedRunView(st);
+  const shown = analysisRunIdx < 0 ? merged : allAnalysisRuns(st)[analysisRunIdx]?.run;
   // The wrapper stays in the DOM even when empty so quiet polls can update just
   // the banner in place instead of rebuilding the whole review (see refreshAnalysis).
   let html = '<div class="analysis-box">';
   html += `<div id="runningBanner">${renderRunningBanner(st)}</div>`;
-  html += renderAnalysisHead(st, shown?.result, shown?.ts);
+  html += renderAnalysisHead(st, shown?.result, shown?.ts, merged);
   // A failed run no longer wipes history — show the error above the surviving review.
   if (st.error) {
-    html += `<div class="analysis-status analysis-status-error">${esc(st.error)} <button class="action-btn small" onclick="_runAnalysis(true)">Retry</button></div>`;
+    const retry =
+      st.errorKind === 'recheck' ? '' : ' <button class="action-btn small" onclick="_runAnalysis(true)">Retry</button>';
+    html += `<div class="analysis-status analysis-status-error">${esc(st.error)}${retry}</div>`;
     if (!shown) return `${html}</div>`;
   }
+  if (st.user?.error)
+    html += `<div class="analysis-status analysis-status-error">User scope: ${esc(st.user.error)}</div>`;
   if (!shown) {
     html += '<div class="analysis-empty">No analysis yet — pick a scope and run one.</div></div>';
     return html;
@@ -2014,7 +2085,7 @@ function renderAnalysis(st) {
   if (r.summary) html += `<div class="analysis-summary">${esc(r.summary)}</div>`;
   html += renderMemoryMap(shown);
 
-  const live = analysisFindings.filter((f) => !isDismissed(f));
+  const live = analysisFindings.filter(isOpen);
   const count = (sev) => live.filter((f) => f.severity === sev).length;
   if (analysisFindings.length) {
     html += '<div class="sev-strip">';
@@ -2028,32 +2099,44 @@ function renderAnalysis(st) {
       html += `<button class="sev-pill active" onclick="_setFileFilter('${escAttrJs(analysisFileFilter.id)}','${escAttrJs(analysisFileFilter.name)}')" title="Clear the file filter">${esc(analysisFileFilter.name)} ×</button>`;
     }
     const nDismissed = dismissedCount();
-    if (nDismissed) {
-      html += `<span class="dismissed-note">${nDismissed} dismissed · <a onclick="_restoreDismissed()">restore</a></span>`;
-    }
+    const nResolved = analysisFindings.filter(isResolved).length;
+    const notes = [];
+    if (nResolved)
+      notes.push(`${nResolved} resolved · <a onclick="_toggleResolved()">${showResolved ? 'hide' : 'show'}</a>`);
+    if (nDismissed) notes.push(`${nDismissed} dismissed · <a onclick="_restoreDismissed()">restore</a>`);
+    if (notes.length) html += `<span class="dismissed-note">${notes.join('<span class="note-gap"></span>')}</span>`;
     if (fixSelected.size) {
       html += `<button class="card-btn fix-plan-btn" onclick="_copyFixPlan()" title="Copy the selected findings as one ordered fix prompt">${COPY_ICON}Copy fix plan (${fixSelected.size})</button>`;
     }
     html += '</div>';
   }
 
-  const visible = live.filter(
+  const listed = showResolved ? [...live, ...analysisFindings.filter(isResolved)] : live;
+  const visible = listed.filter(
     (f) => (analysisFilter === 'all' || f.severity === analysisFilter) && findingMatchesFileFilter(f),
   );
   if (!analysisFindings.length) html += '<div class="analysis-empty">No issues found.</div>';
-  else if (!visible.length) html += '<div class="analysis-empty">Nothing here — filtered out or dismissed.</div>';
+  else if (!visible.length)
+    html += '<div class="analysis-empty">Nothing here — filtered out, resolved or dismissed.</div>';
   for (const f of visible) {
     const idx = analysisFindings.indexOf(f);
-    html += `<div class="analysis-card ${esc(`sev-${f.severity}`)}">`;
+    const resolved = isResolved(f);
+    html += `<div class="analysis-card ${esc(`sev-${f.severity}`)}${resolved ? ' resolved' : ''}">`;
     html += '<div class="analysis-card-head">';
-    html += `<input type="checkbox" class="fix-check" ${fixSelected.has(findingKey(f)) ? 'checked ' : ''}onclick="_toggleFixSelect(${idx})" title="Queue for the fix plan">`;
+    if (!resolved)
+      html += `<input type="checkbox" class="fix-check" ${fixSelected.has(findingKey(f)) ? 'checked ' : ''}onclick="_toggleFixSelect(${idx})" title="Queue for the fix plan">`;
     html += sevLabel(f);
     html += `<span class="kind-badge ${esc(`kind-${f.kind}`)}">${esc(f.kind)}</span>`;
     html += scopeBadge(f);
     html += `<span class="analysis-card-title">${esc(f.title)}</span>`;
     html += '<span class="card-actions">';
     html += `<button class="card-btn" onclick="_copyFindingPrompt(${idx})" title="Copy an agent-ready instruction for this finding">${COPY_ICON}Copy prompt</button>`;
-    html += `<button class="card-btn" onclick="_dismissFinding(this, ${idx})" title="Drop this finding from the list">${DISMISS_ICON}Dismiss</button>`;
+    if (resolved)
+      html += `<button class="card-btn" onclick="_resolveFinding(${idx}, true)" title="Put this finding back in the open list">Reopen</button>`;
+    else {
+      html += `<button class="card-btn" onclick="_resolveFinding(${idx}, false)" title="The file is fixed. A later run can open the finding again">${CHECK_ICON}Mark fixed</button>`;
+      html += `<button class="card-btn" onclick="_dismissFinding(this, ${idx})" title="Not a problem: hide it, also in later runs">${DISMISS_ICON}Dismiss</button>`;
+    }
     html += '</span></div>';
     const files = f.files || [];
     html += '<div class="analysis-card-files">';
@@ -2073,6 +2156,7 @@ function renderAnalysis(st) {
     html += '</div>';
     html += `<div class="analysis-card-detail">${esc(f.detail)}</div>`;
     html += `<div class="analysis-card-suggestion">${esc(f.suggestion)}</div>`;
+    html += renderFindingState(f);
     html += '</div>';
   }
   html += '</div>';
@@ -2519,7 +2603,7 @@ function renderHomeHealth() {
       '<li><span class="home-empty">No run yet. Analyze checks the user scope for conflicts and stale facts.</span></li>';
   } else {
     const findings = (run.result?.findings || [])
-      .filter((f) => !isDismissed(f))
+      .filter(isOpen)
       .sort((a, b) => (SEV_ORDER[a.severity] ?? 3) - (SEV_ORDER[b.severity] ?? 3));
     rows = findings.length
       ? findings

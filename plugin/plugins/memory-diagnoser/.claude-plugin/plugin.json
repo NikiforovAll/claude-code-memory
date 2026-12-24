@@ -1,6 +1,6 @@
 {
   "name": "memory-diagnoser",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "author": { "name": "NikiforovAll" },
-  "description": "A skill to read the Memory Diagnoser's saved analysis results from a session"
+  "description": "A skill to read, start and follow up the Memory Diagnoser's analysis from a session"
 }

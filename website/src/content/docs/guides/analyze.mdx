@@ -126,7 +126,7 @@ The top of the health view has these tiles:
 - **Clean.** Audited files with no findings, out of all audited files.
 - **Trend.** One column of findings for each run, oldest first. It shows when you have two or more runs. Click a column to show that run.
 
-Dismissed findings do not count toward the score or the tiles.
+Resolved and dismissed findings do not count toward the score or the tiles.
 
 Below the tiles are the summary from Claude and the memory map. The summary shows when you view one run. The merged view does not show it. The map has one cell for each audited file, colored by its worst finding. Click a cell to show only the findings for that file. Click it again, or click the file pill in the filter bar, to clear the filter.
 
@@ -136,11 +136,28 @@ Each finding card shows its kind, title, the files it cites, the detail, and a s
 
 - Click a severity pill (**all**, **high**, **med**, **low**) to filter the list.
 - Click **Copy prompt** to copy a fix instruction for that finding. The prompt names the file paths, the kind, severity, title, detail, and action. For auto memory it also asks Claude to update the `MEMORY.md` index lines. Paste it into any Claude Code session.
-- Click **Dismiss** to hide a finding. Dismissals stay after a reload. A new run hides a finding again only when it has the same kind and title. Click **restore** next to the dismissed count to show them again.
+- Click **Mark fixed** when you fixed a finding. It leaves the list and the score. A later run that reports it again opens it again.
+- Click **Dismiss** to hide a finding that is not a problem. Dismissals stay after a reload. A new run hides a finding again only when it has the same kind and title. Click **restore** next to the dismissed count to show them again.
 - Select the check box on several cards, then click **Copy fix plan (n)**. The plan lists the selected findings from high to low severity as one prompt.
 - Click **Copy all** in the header to copy the prompts for all findings that you did not dismiss.
 
-After an analysis, the file tree shows a badge on each file with findings. The badge color is the worst severity. An audited file with no findings shows a hollow dot. When you open a file that has findings, the file view lists them under `Claude analysis — N finding(s) for this file`, with the same **Copy prompt** and **Dismiss** buttons.
+After an analysis, the file tree shows a badge on each file with findings. The badge color is the worst severity. An audited file with no findings shows a hollow dot. When you open a file that has findings, the file view lists them under `Claude analysis — N finding(s) for this file`, with the same **Copy prompt**, **Mark fixed**, and **Dismiss** buttons.
+
+## Check your fixes
+
+When a file of a finding changes after the run, the card says `Changed since, not rechecked`, and the header shows **Recheck (n) changed**. Click it to ask Claude about those findings only. A recheck is one Claude call without reviewers, so it costs much less than a new analysis. It gets the current text of the files and can read your repository. It does not look for new problems.
+
+Each finding gets one of these verdicts, with the reason on its card:
+
+- **Fixed.** The finding is resolved.
+- **Still open.** The finding stays in the list, also when you marked it as fixed.
+- **Unsure.** Claude names the fact it needs. The finding stays as it was.
+
+Click **show** next to the resolved count to see the resolved findings. Click **Reopen** to put one back in the list.
+
+## Use it from a terminal or an agent
+
+The [commands](/claude-code-memory/reference/configuration/#commands) do the same work: `analyze --wait`, fix the files, `recheck --wait`, then `analysis`. They use the running dashboard, and the results show in both places.
 
 ## Runs and storage
 

@@ -56,7 +56,7 @@ describe('isCommand', () => {
 
 describe('parseArgs', () => {
   it('reads values, = values and boolean flags', () => {
-    assert.deepEqual(parseArgs(['api', '--run', '2', '--severity=high', '--json']), {
+    assert.deepEqual(parseArgs(['api', '--run', '2', '--severity=high', '--json'], 'analysis'), {
       flags: { run: '2', severity: 'high', json: true },
       positional: ['api'],
     });

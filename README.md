@@ -67,7 +67,7 @@ The app has no authentication. Bind a non-loopback address only on a network you
 
 To look at a different project, use the project picker (<kbd>Shift</kbd>+<kbd>P</kbd>) or add `?project=/path` to the URL. The pencil button and <kbd>e</kbd> run the editor in `EDITOR`, or `code` when it is not set. Analyze saves its runs in `<config dir>/memory-analysis/`.
 
-Two commands print saved analysis results without the dashboard: `claude-code-memory-explorer projects` lists the projects that have results, and `claude-code-memory-explorer analysis [<project>]` prints the findings of one. `claude-code-memory-explorer help` lists the flags.
+The same analysis works from a terminal or an agent: `analyze` starts a run, `analysis` prints the findings, `recheck` asks Claude if your fixes work, and `resolve` marks findings as fixed. `analyze` and `recheck` need the running dashboard and cost tokens. `claude-code-memory-explorer help` lists the commands and flags.
 
 To let a Claude Code session use these commands, install the skill from the package folder: `claude plugin marketplace add <package folder>/plugin`, then `claude plugin install memory-diagnoser@memory-diagnoser`.
 

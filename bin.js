@@ -3,5 +3,8 @@
 
 const cli = require('./lib/cli');
 
-if (cli.isCommand(process.argv[2])) process.exitCode = cli.main(process.argv.slice(2));
-else require('./server.js');
+if (cli.isCommand(process.argv[2])) {
+  Promise.resolve(cli.main(process.argv.slice(2))).then((code) => {
+    process.exitCode = code;
+  });
+} else require('./server.js');
