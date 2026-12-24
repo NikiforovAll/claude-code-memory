@@ -49,8 +49,14 @@ function cli(args, opts = {}) {
 
 describe('isCommand', () => {
   it('takes the commands and help, and leaves the server flags to the server', () => {
-    for (const a of ['projects', 'analysis', 'help', '--help', '-h']) assert.equal(isCommand(a), true, a);
-    for (const a of [undefined, '--port', '--open', '--project', 'toString']) assert.equal(isCommand(a), false, String(a));
+    for (const a of ['projects', 'analysis', 'help', '--help', '-h', 'anaylze', 'toString']) assert.equal(isCommand(a), true, a);
+    for (const a of [undefined, '--port', '--open', '--project']) assert.equal(isCommand(a), false, String(a));
+  });
+});
+
+describe('an unknown command', () => {
+  it('fails and names the help', () => {
+    for (const a of ['anaylze', 'toString']) assert.equal(cli([a, '--dry-run']).code, 1, a);
   });
 });
 

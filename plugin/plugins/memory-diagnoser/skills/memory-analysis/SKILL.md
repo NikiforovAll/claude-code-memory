@@ -40,7 +40,7 @@ When there are no results, or they are too old for the question, offer a run:
 2. Tell the user what it covers and costs, and start it only when they agree. A request to analyze is that agreement.
 3. Run `analyze --wait` as a background command, or with `--timeout` below the limit of your shell tool. Exit code 3 means that the run goes on: read `analysis` later.
 
-Exit code 2 means that no dashboard runs. Tell the user to start it.
+Exit code 2 means that no dashboard runs, or that it is too old. Pass the message on to the user.
 
 ## Fix findings
 
