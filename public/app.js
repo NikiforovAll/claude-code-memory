@@ -1638,8 +1638,9 @@ function _resolveFinding(idx, undo) {
   return setResolved(analysisFindings[idx], undo);
 }
 
-function _resolveLatestFinding(i) {
-  return setResolved(mergedRunView(lastAnalysisSt)?.result?.findings?.[i], false);
+async function _resolveLatestFinding(i) {
+  await setResolved(mergedRunView(lastAnalysisSt)?.result?.findings?.[i], false);
+  renderPreview();
 }
 
 function _toggleResolved() {
